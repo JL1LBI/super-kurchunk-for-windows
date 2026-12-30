@@ -1,0 +1,8 @@
+pyserial
+pywin32
+psutil
+Pillow
+pystray
+pycaw
+comtypes
+pywinauto
