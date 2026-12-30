@@ -1115,12 +1115,8 @@ def parse_version(text: str) -> Tuple[int, ...]:
     return tuple(nums + [0] * (3 - len(nums)))
 
 
-def fetch_update() -> Optional[Tuple[str, str]]:
-    """GitHub Releases の最新版が現在より新しければ (タグ, URL) を返す。
-
-    Dashboard PRO と同じ掲示板方式。自動更新はせず、通知だけを行う。
-    失敗時は例外を投げず None（通知は無くても本体は動く）。
-    """
+def fetch_latest_release() -> Optional[Tuple[str, str]]:
+    """GitHub Releases の最新版 (タグ, URL) を返す。失敗時は None。"""
     if not GITHUB_REPO:
         return None
     try:
@@ -1134,11 +1130,24 @@ def fetch_update() -> Optional[Tuple[str, str]]:
         with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         tag = str(data.get("tag_name", ""))
-        if parse_version(tag) > parse_version(APP_VERSION):
-            url = str(data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases/latest")
-            return tag, url
+        if not parse_version(tag):
+            return None
+        url = str(data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases/latest")
+        return tag, url
     except Exception as e:
         log(f"[Update] 更新確認に失敗しました: {e}")
+        return None
+
+
+def fetch_update() -> Optional[Tuple[str, str]]:
+    """最新版が現在より新しければ (タグ, URL) を返す。
+
+    Dashboard PRO と同じ掲示板方式。自動更新はせず、通知だけを行う。
+    失敗時や最新版のときは None（通知は無くても本体は動く）。
+    """
+    latest = fetch_latest_release()
+    if latest and parse_version(latest[0]) > parse_version(APP_VERSION):
+        return latest
     return None
 
 
@@ -1165,6 +1174,9 @@ class SuperKurchunkApp:
         self._return_to_settings_after_wizard = False
         self.update_info: Optional[Tuple[str, str]] = None
         self._notified_update_tag: Optional[str] = None
+        self._manual_update_checking = False
+        self._manual_update_result: Optional[Tuple[str, str]] = None
+        self.btn_update_check = None
         self.update_banner: Optional[tk.Label] = None
         self.raw_in_states: Dict[str, bool] = {}
 
@@ -2212,9 +2224,26 @@ class SuperKurchunkApp:
             _clear_led_tests()
             self._show_wizard(from_settings=True)
 
+        def _on_check_update():
+            if self._manual_update_checking:
+                return
+            self._manual_update_checking = True
+            if self.btn_update_check is not None:
+                self.btn_update_check.config(text="確認中…", state="disabled")
+
+            def worker():
+                self._manual_update_result = fetch_latest_release()
+                self.gui_queue.put("MANUAL_UPDATE_RESULT")
+
+            threading.Thread(target=worker, daemon=True).start()
+
         ttk.Button(frm_foot, text="初期値に戻す", command=_on_reset_defaults, width=12).pack(side="left")
         ttk.Button(frm_foot, text="保存して適用", command=_on_save, width=14).pack(side="left", padx=6)
         ttk.Button(frm_foot, text="初期セットアップ", command=_on_launch_setup, width=16).pack(side="left", padx=6)
+        self.btn_update_check = ttk.Button(
+            frm_foot, text="更新確認", command=_on_check_update, width=12
+        )
+        self.btn_update_check.pack(side="left", padx=6)
 
         lbl_credit = tk.Label(
             frm_foot,
@@ -2328,6 +2357,36 @@ class SuperKurchunkApp:
                     return
                 time.sleep(1)
 
+    def _on_manual_update_result(self):
+        self._manual_update_checking = False
+        if self.btn_update_check is not None:
+            self.btn_update_check.config(text="更新確認", state="normal")
+        latest = self._manual_update_result
+        self._manual_update_result = None
+        if latest is None:
+            messagebox.showwarning(
+                APP_NAME,
+                "更新を確認できませんでした。\nインターネット接続を確認して、もう一度お試しください。",
+                parent=self.root,
+            )
+            return
+        tag, url = latest
+        if parse_version(tag) > parse_version(APP_VERSION):
+            self.update_info = latest
+            self._notify_update()
+            if messagebox.askyesno(
+                APP_NAME,
+                f"新しいバージョン {tag} があります（現在 v{APP_VERSION}）。\n配布ページを開きますか？",
+                parent=self.root,
+            ):
+                webbrowser.open(url)
+        else:
+            messagebox.showinfo(
+                APP_NAME,
+                f"最新版です。\n現在のバージョン: v{APP_VERSION}",
+                parent=self.root,
+            )
+
     def _process_gui_queue(self):
         if not self.root:
             return
@@ -2341,6 +2400,8 @@ class SuperKurchunkApp:
                     self._show_wizard()
                 elif cmd == "UPDATE_AVAILABLE":
                     self._notify_update()
+                elif cmd == "MANUAL_UPDATE_RESULT":
+                    self._on_manual_update_result()
                 elif cmd == "QUIT":
                     self.shutdown()
                     self.root.quit()
